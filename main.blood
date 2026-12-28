@@ -1,0 +1,179 @@
+/// `sift`: a zero-GC fuzzy finder in Blood inspired by `fzf`.
+namespace sift
+
+@derive(cli.Command)
+pub struct Args {
+    @cli.Command(short: "f", help: "Non-interactive filter query (fzf --filter compatibility)", default: "")
+    filter: str,
+    @cli.Command(short: "q", help: "Alias for query", default: "")
+    query: str,
+    @cli.Command(short: "d", help: "Walk a directory for candidate paths instead of stdin", default: "")
+    dir: str,
+    @cli.Command(help: "Read candidates from a file instead of stdin", default: "")
+    file: str,
+    @cli.Command(short: "e", help: "Enable exact-match mode by default")
+    exact: bool,
+    @cli.Command(short: "i", help: "Force case-insensitive matching")
+    ignore_case: bool,
+    @cli.Command(short: "s", help: "Force case-sensitive matching")
+    case_sensitive: bool,
+    @cli.Command(short: "n", help: "Maximum number of matches to output (0 = all)", default: "0")
+    limit: u64,
+    @cli.Command(short: "r", help: "Reverse the ranked output order")
+    reverse: bool,
+    @cli.Command(help: "Prefix each match with its numeric score")
+    with_score: bool,
+    @cli.Command(short: "c", help: "Highlight matched characters with ANSI color")
+    color: bool,
+    @cli.Command(help: "Emit matches as JSON")
+    json: bool,
+    @cli.Command(short: "1", help: "Output only the single top match")
+    first: bool,
+    @cli.Command(positional: true, help: "Query terms (e.g. sift td or sift ^src .tsx$ !Icon)")
+    terms: Vec<str>,
+}
+
+priv fn should_skip_dir(name: str) -> bool {
+    name == ".git" || name == "node_modules" || name == "target" || name == "dist" || name == "out" || name == ".next"
+}
+
+priv fn walk_dir_collect(base: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let current = if rel.is_empty() { base.clone() } else { std.path.join(base, rel) }
+    let entries = std.sys.Fs.list(current)?
+    for entry in entries {
+        if entry.kind is .Dir {
+            if !should_skip_dir(entry.name) {
+                let next_rel = if rel.is_empty() { entry.name.clone() } else { std.path.join(rel, entry.name) }
+                walk_dir_collect(base, next_rel, mut out)?
+            }
+        } else if entry.kind is .File {
+            let next_rel = if rel.is_empty() { entry.name.clone() } else { std.path.join(rel, entry.name) }
+            out.push(next_rel)
+        }
+    }
+}
+
+priv fn split_lines_clean(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    for raw in text.lines() {
+        let clean = if raw.ends_with("\r") {
+            let v: view str = raw[..raw.len() - 1]
+            v.to_owned()
+        } else {
+            raw.clone()
+        }
+        if !clean.is_empty() {
+            lines.push(clean)
+        }
+    }
+    lines
+}
+
+priv fn read_candidates(args: Args) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    if !args.dir.is_empty() {
+        let files: Vec<str> = []
+        walk_dir_collect(args.dir, "", mut files)?
+        files.sort()
+        return files
+    }
+    if !args.file.is_empty() {
+        let text = std.sys.Fs.read_text(args.file)?
+        return split_lines_clean(text)
+    }
+    let bytes = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let text = bytes.to_str()?
+    split_lines_clean(text)
+}
+
+priv fn resolve_case_mode(args: Args) -> CaseMode {
+    if args.case_sensitive {
+        .Sensitive
+    } else if args.ignore_case {
+        .Ignore
+    } else {
+        .Smart
+    }
+}
+
+@derive(Eq, Show)
+pub struct RunOutput {
+    pub exit_code: u8
+    pub stdout: str
+}
+
+priv fn resolve_query(args: Args) -> str {
+    if !args.filter.is_empty() {
+        args.filter.clone()
+    } else if !args.query.is_empty() {
+        args.query.clone()
+    } else if !args.terms.is_empty() {
+        std.text.join(args.terms, " ")
+    } else {
+        ""
+    }
+}
+
+/// Pure core execution: rank candidate lines and render output according to `args`.
+pub fn execute_on_lines(candidates: [str], args: Args) -> RunOutput {
+    let query = resolve_query(args)
+    let opts = MatchOptions {
+        case_mode: resolve_case_mode(args),
+        exact: args.exact,
+    }
+    let eff_limit = if args.first { 1 } else { args.limit }
+    let matches = rank_lines(candidates, query, opts, eff_limit, args.reverse)
+
+    if matches.is_empty() {
+        let empty_out = if args.json { "[]\n" } else { "" }
+        return RunOutput { exit_code: 1, stdout: empty_out }
+    }
+
+    if args.json {
+        let encoded = std.json.encode(matches)
+        let out = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+        out.push_str(encoded)
+        out.push_byte('\n')
+        return RunOutput { exit_code: 0, stdout: out.to_str() ?? "[]\n" }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for item in matches {
+        if args.with_score {
+            out.push_i64(item.score)
+            out.push_byte('\t')
+        }
+        if args.color {
+            out.push_str(highlight_ansi(item.line, item.positions))
+        } else {
+            out.push_str(item.line)
+        }
+        out.push_byte('\n')
+    }
+    RunOutput { exit_code: 0, stdout: out.to_str() ?? "" }
+}
+
+pub fn run_sift(args: Args) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let candidates = read_candidates(args)?
+    let result = execute_on_lines(candidates, args)
+    if !result.stdout.is_empty() {
+        std.sys.Stdio.write_out(result.stdout)?
+    }
+    result.exit_code
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    try {
+        let args = cli.parse_versioned<Args>("sift", "0.1.0", std.os.args())?
+        run_sift(args)?
+    } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("sift: io error: $path")
+            2
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("sift: input is not valid UTF-8")
+            2
+        },
+        u => cli.report(u),
+    }
+}

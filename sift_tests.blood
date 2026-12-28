@@ -1,0 +1,106 @@
+/// Unit and CLI pipeline tests for `sift`.
+namespace sift
+
+test "word boundary and camelCase rank higher than scattered matches" {
+    let top_td = rank_lines(
+        ["zzzz/atxxxd.txt", "src/components/ToolDirectory.tsx", "docs/today.md"],
+        "td",
+        MatchOptions {},
+        0,
+        false,
+    )
+    assert top_td.len() == 3
+    assert top_td[0].line == "src/components/ToolDirectory.tsx"
+}
+
+test "smart case is insensitive on lowercase and sensitive on uppercase" {
+    let lines: Vec<str> = ["readme.md", "README.md"]
+    let lower = rank_lines(lines, "read", MatchOptions {}, 0, false)
+    assert lower.len() == 2
+    let upper = rank_lines(lines, "READ", MatchOptions {}, 0, false)
+    assert upper.len() == 1
+    assert upper[0].line == "README.md"
+}
+
+test "extended query supports multi-term, exact, prefix, suffix, and negation" {
+    let lines: Vec<str> = [
+        "src/app/globals.css",
+        "src/components/ToolRow.tsx",
+        "src/components/ToolIcon.tsx",
+        "tests/hub.spec.ts",
+    ]
+
+    let tsx_only = rank_lines(lines, "^src .tsx$ !Icon", MatchOptions {}, 0, false)
+    assert tsx_only.len() == 1
+    assert tsx_only[0].line == "src/components/ToolRow.tsx"
+
+    let exact_hit = rank_lines(lines, "'spec", MatchOptions {}, 0, false)
+    assert exact_hit.len() == 1
+    assert exact_hit[0].line == "tests/hub.spec.ts"
+}
+
+test "highlight_ansi wraps matched bytes in bold green escapes" {
+    let res = match_line("abc", "ac", MatchOptions {})
+    let .Some(outcome) = res else {
+        assert false
+        return
+    }
+    let colored = highlight_ansi("abc", outcome.positions)
+    assert colored.contains("\x1b[1;32ma\x1b[0m")
+    assert colored.contains("\x1b[1;32mc\x1b[0m")
+}
+
+test "cli pipeline filters lines and exits 0 on match, 1 on miss" {
+    let lines: Vec<str> = ["src/main.blood", "src/matcher.blood", "README.md"]
+    let hit_args = cli.parse<Args>(["-f", "mat", "--limit", "1"])?
+    let hit = execute_on_lines(lines, hit_args)
+    assert hit.exit_code == 0
+    assert hit.stdout == "src/matcher.blood\n"
+
+    let miss_args = cli.parse<Args>(["-f", "zzz"])?
+    let miss = execute_on_lines(lines, miss_args)
+    assert miss.exit_code == 1
+    assert miss.stdout == ""
+}
+
+test "cli pipeline emits JSON and ANSI color output cleanly" {
+    let lines: Vec<str> = ["src/ToolDirectory.tsx", "README.md"]
+    let json_args = cli.parse<Args>(["-f", "td", "--json"])?
+    let json_res = execute_on_lines(lines, json_args)
+    assert json_res.exit_code == 0
+    assert json_res.stdout.contains("\"line\":\"src/ToolDirectory.tsx\"")
+
+    let color_args = cli.parse<Args>(["-f", "td", "--color", "-1"])?
+    let color_res = execute_on_lines(lines, color_args)
+    assert color_res.exit_code == 0
+    assert color_res.stdout.contains("\x1b[1;32m")
+}
+
+test "positional queries work without flags" {
+    let lines: Vec<str> = [
+        "src/components/ToolDirectory.tsx",
+        "src/components/ToolRow.tsx",
+        "src/components/ToolIcon.tsx",
+        "README.md",
+    ]
+    let simple = execute_on_lines(lines, cli.parse<Args>(["td", "-1"])?)
+    assert simple.exit_code == 0
+    assert simple.stdout == "src/components/ToolDirectory.tsx\n"
+
+    let multi = execute_on_lines(lines, cli.parse<Args>(["^src", ".tsx$", "!Icon"])?)
+    assert multi.exit_code == 0
+    assert multi.stdout.contains("ToolDirectory.tsx")
+    assert multi.stdout.contains("ToolRow.tsx")
+    assert !multi.stdout.contains("ToolIcon.tsx")
+}
+
+test "reverse and with-score flags format ranked results" {
+    let lines: Vec<str> = ["alpha_beta", "ab"]
+    let args = cli.parse<Args>(["-f", "ab", "--with-score", "--reverse"])?
+    let res = execute_on_lines(lines, args)
+    assert res.exit_code == 0
+    let out_lines = res.stdout.trim().lines()
+    assert out_lines.len() == 2
+    assert out_lines[0].ends_with("\talpha_beta")
+    assert out_lines[1].ends_with("\tab")
+}
