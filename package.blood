@@ -1,0 +1,7 @@
+Package {
+    name: "sift"
+    version: "0.1.0"
+    entry: "sift.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: [.Env, .Fs, .Stdio]
+}

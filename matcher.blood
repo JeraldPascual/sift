@@ -1,0 +1,507 @@
+/// Fuzzy matching, extended search parsing, and fzf-style ranking.
+namespace sift
+
+@derive(Copy, Eq, Show)
+pub enum CaseMode {
+    Smart
+    Ignore
+    Sensitive
+}
+
+@derive(Copy, Eq, Show)
+pub enum TermKind {
+    Fuzzy
+    Exact
+    Prefix
+    Suffix
+}
+
+@derive(Eq, Show)
+pub struct QueryTerm {
+    pub text: str
+    pub kind: TermKind
+    pub negated: bool
+}
+
+@derive(Eq, Show)
+pub struct MatchOutcome {
+    pub score: i64
+    pub positions: Vec<u64>
+}
+
+@derive(Eq, Show, std.Json)
+pub struct ScoredLine {
+    pub line: str
+    pub score: i64
+    pub index: u64
+    pub positions: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+pub struct MatchOptions {
+    pub case_mode: CaseMode = .Smart
+    pub exact: bool = false
+}
+
+priv const SCORE_MATCH: i64 = 16
+priv const SCORE_GAP_START: i64 = -3
+priv const SCORE_GAP_EXT: i64 = -1
+priv const BONUS_BOUNDARY: i64 = 8
+priv const BONUS_BOUNDARY_DELIMITER: i64 = 12
+priv const BONUS_CAMEL: i64 = 8
+priv const BONUS_CONSECUTIVE: i64 = 6
+priv const BONUS_FIRST_CHAR_MULT: i64 = 2
+
+priv fn is_ascii_upper(b: u8) -> bool {
+    b >= 'A' && b <= 'Z'
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn to_lower_byte(b: u8) -> u8 {
+    if is_ascii_upper(b) { b + 32 } else { b }
+}
+
+priv fn has_uppercase(s: str) -> bool {
+    for i in 0..s.len() {
+        if is_ascii_upper(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn effective_case_sensitive(query: str, mode: CaseMode) -> bool {
+    match mode {
+        .Sensitive => true,
+        .Ignore => false,
+        .Smart => has_uppercase(query),
+    }
+}
+
+priv fn bytes_equal(a: u8, b: u8, case_sensitive: bool) -> bool {
+    if case_sensitive {
+        a == b
+    } else {
+        to_lower_byte(a) == to_lower_byte(b)
+    }
+}
+
+priv fn is_path_sep(b: u8) -> bool {
+    b == '/' || b == '\\'
+}
+
+priv fn is_delimiter(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '-' || b == '_' || b == '.' || b == ':' || b == ',' || b == ';'
+}
+
+priv fn boundary_bonus(haystack: [u8], pos: u64) -> i64 {
+    if pos == 0 {
+        return BONUS_BOUNDARY_DELIMITER
+    }
+    let prev = haystack[pos - 1]
+    let cur = haystack[pos]
+    if is_path_sep(prev) {
+        return BONUS_BOUNDARY_DELIMITER
+    }
+    if is_delimiter(prev) {
+        return BONUS_BOUNDARY
+    }
+    if is_ascii_lower(prev) && is_ascii_upper(cur) {
+        return BONUS_CAMEL
+    }
+    if !is_ascii_digit(prev) && is_ascii_digit(cur) {
+        return BONUS_CAMEL
+    }
+    0
+}
+
+/// Parse an fzf-style extended query string into space-separated terms.
+/// Supports `'exact`, `^prefix`, `suffix$`, and `!negation`.
+pub fn parse_query(query: str, default_exact: bool) -> Vec<QueryTerm> {
+    let terms: Vec<QueryTerm> = []
+    let raw_parts = query.split(" ")
+    for part in raw_parts {
+        if part.is_empty() {
+            continue
+        }
+        let negated = part.starts_with("!")
+        let start_idx: u64 = if negated { 1 } else { 0 }
+        let body: view str = part[start_idx..]
+        if body.is_empty() {
+            continue
+        }
+
+        let mut_kind: TermKind = if default_exact { .Exact } else { .Fuzzy }
+        let text_start: u64 = 0
+        let text_end: u64 = body.len()
+
+        if body.starts_with("'") {
+            mut_kind = .Exact
+            text_start = 1
+        } else if body.starts_with("^") {
+            mut_kind = .Prefix
+            text_start = 1
+        } else if body.ends_with("$") && body.len() > 1 {
+            mut_kind = .Suffix
+            text_end = body.len() - 1
+        }
+
+        if text_start < text_end {
+            let slice: view str = body[text_start..text_end]
+            terms.push(QueryTerm {
+                text: slice.to_owned(),
+                kind: mut_kind,
+                negated,
+            })
+        }
+    }
+    terms
+}
+
+priv fn score_span(haystack: [u8], start: u64, len: u64) -> MatchOutcome {
+    let positions: Vec<u64> = Vec.with_capacity(len)
+    let score: i64 = 0
+    for i in 0..len {
+        let pos = start + i
+        positions.push(pos)
+        let b = boundary_bonus(haystack, pos)
+        if i == 0 {
+            score += SCORE_MATCH + b * BONUS_FIRST_CHAR_MULT
+        } else {
+            score += SCORE_MATCH + BONUS_CONSECUTIVE + b
+        }
+    }
+    // Prefer earlier matches slightly on exact/prefix hits.
+    score -= start.to_i64() / 4
+    MatchOutcome { score, positions }
+}
+
+priv fn match_prefix(haystack: [u8], needle: [u8], case_sensitive: bool) -> Option<MatchOutcome> {
+    let n = needle.len()
+    if n == 0 {
+        return .Some(MatchOutcome { score: 0, positions: [] })
+    }
+    if haystack.len() < n {
+        return .None
+    }
+    for i in 0..n {
+        if !bytes_equal(haystack[i], needle[i], case_sensitive) {
+            return .None
+        }
+    }
+    .Some(score_span(haystack, 0, n))
+}
+
+priv fn match_suffix(haystack: [u8], needle: [u8], case_sensitive: bool) -> Option<MatchOutcome> {
+    let n = needle.len()
+    if n == 0 {
+        return .Some(MatchOutcome { score: 0, positions: [] })
+    }
+    if haystack.len() < n {
+        return .None
+    }
+    let start = haystack.len() - n
+    for i in 0..n {
+        if !bytes_equal(haystack[start + i], needle[i], case_sensitive) {
+            return .None
+        }
+    }
+    .Some(score_span(haystack, start, n))
+}
+
+priv fn match_exact(haystack: [u8], needle: [u8], case_sensitive: bool) -> Option<MatchOutcome> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(MatchOutcome { score: 0, positions: [] })
+    }
+    if hlen < nlen {
+        return .None
+    }
+
+    let best_found = false
+    let best_score: i64 = 0
+    let best_start: u64 = 0
+    let max_start = hlen - nlen
+
+    for start in 0..=max_start {
+        let ok = for j in 0..nlen {
+            if !bytes_equal(haystack[start + j], needle[j], case_sensitive) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            let cand = score_span(haystack, start, nlen)
+            if !best_found || cand.score > best_score {
+                best_found = true
+                best_score = cand.score
+                best_start = start
+            }
+        }
+    }
+
+    if best_found {
+        .Some(score_span(haystack, best_start, nlen))
+    } else {
+        .None
+    }
+}
+
+/// Forward-then-backward tightest-window fuzzy match with boundary and consecutive bonuses.
+/// Tries starting at each occurrence of needle[0] up to a cap to find the highest-scoring alignment.
+priv fn score_positions(haystack: [u8], positions: [u64]) -> i64 {
+    if positions.len() == 0 {
+        return 0
+    }
+    let score: i64 = 0
+    let consec: i64 = 0
+    let prev_pos: u64 = 0
+    for i in 0..positions.len() {
+        let pos = positions[i]
+        let b = boundary_bonus(haystack, pos)
+        if i == 0 {
+            score += SCORE_MATCH + b * BONUS_FIRST_CHAR_MULT
+            consec = 1
+        } else if pos == prev_pos + 1 {
+            consec += 1
+            score += SCORE_MATCH + BONUS_CONSECUTIVE * consec + b
+        } else {
+            let gap = (pos - prev_pos - 1).to_i64()
+            score += SCORE_MATCH + b + SCORE_GAP_START + SCORE_GAP_EXT * (gap - 1)
+            consec = 1
+        }
+        prev_pos = pos
+    }
+    // Slight tiebreak preference for matches near the start of the candidate.
+    score -= positions[0].to_i64() / 8
+    score
+}
+
+priv fn greedy_align_from(
+    haystack: [u8],
+    needle: [u8],
+    start_at: u64,
+    case_sensitive: bool,
+) -> Option<Vec<u64>> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    let pos: Vec<u64> = Vec.with_capacity(nlen)
+    let qi: u64 = 0
+    for hi in start_at..hlen {
+        if bytes_equal(haystack[hi], needle[qi], case_sensitive) {
+            pos.push(hi)
+            qi += 1
+            if qi == nlen {
+                break
+            }
+        }
+    }
+    if qi < nlen {
+        return .None
+    }
+    // Backward compaction: tighten match span toward the last matched character,
+    // which naturally improves consecutive runs and boundary alignments.
+    let end_idx = pos[nlen - 1]
+    if nlen >= 2 {
+        let back_hi = end_idx
+        let bi = nlen - 1
+        while bi > 0 {
+            bi -= 1
+            let target = needle[bi]
+            let scan = back_hi
+            while scan > pos[bi] {
+                scan -= 1
+                if bytes_equal(haystack[scan], target, case_sensitive) {
+                    let cur_bonus = boundary_bonus(haystack, pos[bi])
+                    let new_bonus = boundary_bonus(haystack, scan)
+                    let tighter = scan + 1 == back_hi
+                    if tighter || new_bonus >= cur_bonus {
+                        pos[bi] = scan
+                        break
+                    }
+                }
+            }
+            back_hi = pos[bi]
+        }
+    }
+    .Some(pos)
+}
+
+pub fn match_fuzzy(haystack: [u8], needle: [u8], case_sensitive: bool) -> Option<MatchOutcome> {
+    let hlen = haystack.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return .Some(MatchOutcome { score: 0, positions: [] })
+    }
+    if hlen < nlen {
+        return .None
+    }
+
+    let best_found = false
+    let best_score: i64 = 0
+    let best_pos: Vec<u64> = []
+    let first = needle[0]
+    let attempts: u64 = 0
+    let max_start = hlen - nlen
+
+    for hi in 0..=max_start {
+        if bytes_equal(haystack[hi], first, case_sensitive) {
+            if greedy_align_from(haystack, needle, hi, case_sensitive) is .Some(pos) {
+                let s = score_positions(haystack, pos)
+                if !best_found || s > best_score {
+                    best_found = true
+                    best_score = s
+                    best_pos = move pos
+                }
+                attempts += 1
+                if attempts >= 16 {
+                    break
+                }
+            } else {
+                // If no subsequence exists from here, none exists later either.
+                break
+            }
+        }
+    }
+
+    if best_found {
+        .Some(MatchOutcome { score: best_score, positions: best_pos })
+    } else {
+        .None
+    }
+}
+
+priv fn match_term(haystack: [u8], term: QueryTerm, mode: CaseMode) -> Option<MatchOutcome> {
+    let cs = effective_case_sensitive(term.text, mode)
+    match term.kind {
+        .Fuzzy => match_fuzzy(haystack, term.text, cs),
+        .Exact => match_exact(haystack, term.text, cs),
+        .Prefix => match_prefix(haystack, term.text, cs),
+        .Suffix => match_suffix(haystack, term.text, cs),
+    }
+}
+
+priv fn merge_positions(mut dst: Vec<u64>, src: [u64]) {
+    for i in 0..src.len() {
+        let p = src[i]
+        if !dst.contains(p) {
+            dst.push(p)
+        }
+    }
+    dst.sort()
+}
+
+/// Evaluate a full extended query against a single candidate line.
+pub fn match_line(line: str, query: str, opts: MatchOptions) -> Option<MatchOutcome> {
+    let trimmed = query.trim()
+    if trimmed.is_empty() {
+        return .Some(MatchOutcome { score: 0, positions: [] })
+    }
+    let terms = parse_query(trimmed, opts.exact)
+    if terms.is_empty() {
+        return .Some(MatchOutcome { score: 0, positions: [] })
+    }
+
+    let total_score: i64 = 0
+    let merged_pos: Vec<u64> = []
+
+    for term in terms {
+        let hit = match_term(line, term, opts.case_mode)
+        if term.negated {
+            if hit.is_some() {
+                return .None
+            }
+        } else {
+            let .Some(outcome) = hit else {
+                return .None
+            }
+            total_score += outcome.score
+            merge_positions(mut merged_pos, outcome.positions)
+        }
+    }
+
+    .Some(MatchOutcome { score: total_score, positions: merged_pos })
+}
+
+/// Filter and rank candidate lines for `query`.
+/// Orders by descending score, then shorter line length, then original index.
+pub fn rank_lines(
+    lines: [str],
+    query: str,
+    opts: MatchOptions,
+    limit: u64,
+    reverse: bool,
+) -> Vec<ScoredLine> {
+    let scored: Vec<ScoredLine> = []
+    for i in 0..lines.len() {
+        let line = lines[i]
+        if match_line(line, query, opts) is .Some(outcome) {
+            scored.push(ScoredLine {
+                line: line.clone(),
+                score: outcome.score,
+                index: i,
+                positions: outcome.positions,
+            })
+        }
+    }
+
+    scored.sort_by { a, b =>
+        if a.score != b.score {
+            b.score.cmp(a.score)
+        } else if a.line.len() != b.line.len() {
+            a.line.len().cmp(b.line.len())
+        } else {
+            a.index.cmp(b.index)
+        }
+    }
+
+    if limit > 0 && scored.len() > limit {
+        scored.truncate(limit)
+    }
+
+    if reverse {
+        scored.reverse()
+    }
+
+    scored
+}
+
+/// Format a candidate line with ANSI bold-green highlighting on matched byte offsets.
+pub fn highlight_ansi(line: str, positions: [u64]) -> str {
+    if positions.len() == 0 {
+        return line.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len() + positions.len() * 10)
+    let pi: u64 = 0
+    let in_hl = false
+
+    for i in 0..line.len() {
+        let is_hit = pi < positions.len() && positions[pi] == i
+        if is_hit {
+            pi += 1
+        }
+        if is_hit && !in_hl {
+            out.push_str("\x1b[1;32m")
+            in_hl = true
+        } else if !is_hit && in_hl {
+            out.push_str("\x1b[0m")
+            in_hl = false
+        }
+        out.push_byte(line.byte(i))
+    }
+
+    if in_hl {
+        out.push_str("\x1b[0m")
+    }
+
+    out.to_str() ?? line.clone()
+}
