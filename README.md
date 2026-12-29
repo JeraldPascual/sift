@@ -2,8 +2,9 @@
   <img src="./assets/logo.svg" width="96" height="96" alt="sift logo">
 </p>
 
-<h1 align="center">sift <img src="https://builtwithblood.com/badge/JeraldPascual/sift" alt="Listed on Built with Blood" />
-</h1>
+<h1 align="center">sift <a href="https://builtwithblood.com/p/JeraldPascual/sift">
+  <img src="https://builtwithblood.com/badge/JeraldPascual/sift" alt="Listed on Built with Blood" />
+</a></h1>
 
 <p align="center">
   A zero-GC fuzzy finder written in <a href="https://blood-lang.org">Blood</a>, inspired by <code>fzf</code>.
